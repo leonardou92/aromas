@@ -19,6 +19,13 @@ function nombreBonito(nombre) {
     .map((w) => (/\./.test(w) || /^(ch|vs|ysl|dg|cr|jpg|ck)$/.test(w) ? w.toUpperCase() : w.charAt(0).toUpperCase() + w.slice(1)))
     .join(' ');
 }
+// Igual que slugPerfume del front (src/lib/compartir.ts): "279. MONTALE ROSES MUSK" + 634 -> "montale-roses-musk-634"
+function slugPerfume(p) {
+  const base = String(p.nombre || '').replace(/^\s*\d+\.\s*/, '')
+    .normalize('NFD').replace(/[̀-ͯ]/g, '')
+    .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+  return `${base || 'perfume'}-${p.id}`;
+}
 const tamanoDe = (nombreFormula) => {
   const m = String(nombreFormula || '').match(/(\d+(?:[.,]\d+)?)\s*ml/i);
   return m ? Number(m[1].replace(',', '.')) : null;
@@ -88,6 +95,9 @@ async function paginaCompartir(req, res) {
         ? p.image_url.replace(/^http:\/\//i, 'https://')
         : `${TIENDA_URL}/logo.png`;
     const enlace = `${TIENDA_URL}/p/${escapar(req.params.slug)}`;
+    // Dirección oficial para Google: la página del perfume en la tienda (/perfume/<nombre>-<id>, la entrega
+    // servidor-tienda.mjs del front). A las personas se las sigue llevando a /?producto=<id>.
+    const paginaPerfume = `${TIENDA_URL}/perfume/${slugPerfume(p)}`;
 
     res.set('Cache-Control', 'public, max-age=600');
     res.type('html').send(`<!doctype html>
@@ -107,7 +117,7 @@ async function paginaCompartir(req, res) {
 <meta property="og:image:alt" content="${escapar(titulo)}">` : ''}
 <meta property="og:url" content="${enlace}">
 <meta name="twitter:card" content="summary_large_image">
-<link rel="canonical" href="${escapar(tiendaProducto)}">
+<link rel="canonical" href="${escapar(paginaPerfume)}">
 <script>location.replace(${JSON.stringify(tiendaProducto)});</script>
 </head><body style="font-family:system-ui,sans-serif;text-align:center;padding:40px 16px">
 <p>Abriendo <a href="${escapar(tiendaProducto)}">${escapar(nombre)} en Mirra Perfumería</a>…</p>
