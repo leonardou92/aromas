@@ -59,9 +59,11 @@ async function paginaCompartir(req, res) {
     else if (tamanos.length) partes.push(`${tamanos.join(', ').replace(/, (\d+)$/, ' y $1')} ml`);
     if (nombreMirra) partes.push('Mirra Perfumería');
     const descripcion = partes.join(' · ').replace(' · Agotado', ' Agotado') || 'Perfumes inspirados en las grandes fragancias.';
+    // Foto: la de las notas ("Huele a", hecha con IA) si la ficha la tiene; si no, la foto de siempre.
     // WhatsApp a veces no muestra fotos con http: se pide siempre por https (la foto guardada no cambia)
-    const imagen = /^https?:\/\//i.test(p.image_url || '')
-      ? p.image_url.replace(/^http:\/\//i, 'https://')
+    const fotoGuardada = ficha?.fotos?.huele || p.image_url || '';
+    const imagen = /^https?:\/\//i.test(fotoGuardada)
+      ? fotoGuardada.replace(/^http:\/\//i, 'https://')
       : `${TIENDA_URL}/logo.png`;
     const enlace = `${TIENDA_URL}/p/${escapar(req.params.slug)}`;
 
