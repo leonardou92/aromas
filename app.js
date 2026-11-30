@@ -127,6 +127,8 @@ app.post('/api/whatsapp/webhook', whatsappRoutes.webhookHandler);
 
 // Enlace propio por perfume (vista previa para WhatsApp/Instagram): /p/ch-good-girl-33
 app.get('/p/:slug', require('./routes/compartir').paginaCompartir);
+// Foto armada para esa vista previa (1200 × 630 con "Huele a", nombre Mirra e inspirado en)
+app.get('/p/:slug/foto.jpg', require('./routes/compartir').fotoCompartir);
 
 // "Avísame cuando llegue": la tienda deja el aviso sin sesión; el panel lo gestiona con sesión (más abajo)
 const avisosLlegadaRoutes = require('./routes/avisosLlegada');
