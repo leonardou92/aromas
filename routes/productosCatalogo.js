@@ -19,7 +19,9 @@ router.get('/', async (req, res) => {
     const includeOut = includeOutOfStock === 'true';
     const lim = limit && !isNaN(Number(limit)) ? Number(limit) : null;
 
-    const patternClause = hasQ ? `%${q}%` : null;
+    // Sin acentos ni mayúsculas: "Sandalo" encuentra "Sándalo" (el nombre se compara igual, con translate)
+    const sinAcentos = (t) => String(t).toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[%_]/g, '');
+    const patternClause = hasQ ? `%${sinAcentos(q)}%` : null;
     let prodIdRows;
 
     if (hasQ) {
@@ -30,7 +32,7 @@ router.get('/', async (req, res) => {
         JOIN almacenes a ON a.id = i.almacen_id
         WHERE a.es_materia_prima IS NOT TRUE
           AND p.visible_en_catalogo IS NOT FALSE
-          AND (p.nombre ILIKE ${patternClause} OR p.ficha->>'nombre_mirra' ILIKE ${patternClause})
+          AND (translate(lower(p.nombre), 'áéíóúüàèìòùñ', 'aeiouuaeioun') LIKE ${patternClause} OR translate(lower(p.ficha->>'nombre_mirra'), 'áéíóúüàèìòùñ', 'aeiouuaeioun') LIKE ${patternClause})
         ${lim ? sql`LIMIT ${lim}` : sql``}
       `;
     } else {
@@ -55,7 +57,7 @@ router.get('/', async (req, res) => {
           LEFT JOIN categorias c ON c.id = p.categoria_id
           LEFT JOIN marcas m ON m.id = p.marca_id
           WHERE p.visible_en_catalogo IS NOT FALSE
-          ${patternClause ? sql`AND (p.nombre ILIKE ${patternClause} OR p.ficha->>'nombre_mirra' ILIKE ${patternClause})` : sql``}
+          ${patternClause ? sql`AND (translate(lower(p.nombre), 'áéíóúüàèìòùñ', 'aeiouuaeioun') LIKE ${patternClause} OR translate(lower(p.ficha->>'nombre_mirra'), 'áéíóúüàèìòùñ', 'aeiouuaeioun') LIKE ${patternClause})` : sql``}
           ORDER BY RANDOM()
           ${lim ? sql`LIMIT ${lim}` : sql``}
         `;
