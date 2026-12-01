@@ -715,117 +715,101 @@ router.get('/cupones-resumen', async (req, res) => {
   }
 });
 
-// Buscar pedidos por ID o nombre del cliente
 // GET /api/pedidos-venta/buscar?q=termino
+// Buscador de la pantalla Pedidos: la búsqueda la hace la base y devuelve solo los pedidos que
+// coinciden (antes el panel descargaba TODOS los pedidos y buscaba en el teléfono).
+// Busca por nombre del cliente (sin importar acentos ni mayúsculas), cédula (con o sin V/E,
+// puntos o guiones, desde 5 caracteres), teléfono (solo dígitos, desde 7) y número de pedido.
+// Devuelve siempre una lista (los 100 más recientes que coinciden), con el mismo formato que /paginated.
 router.get('/buscar', async (req, res) => {
   try {
-    const searchTerm = req.query.q;
-    if (!searchTerm || searchTerm.trim() === '') {
-      return res.status(400).json({ error: 'Término de búsqueda requerido' });
-    }
+    const term = String(req.query.q || '').trim().toLowerCase();
+    if (!term) return res.status(400).json({ error: 'Término de búsqueda requerido' });
 
-    // Verificar si es una búsqueda por ID (numérico)
-    const isNumericSearch = !isNaN(searchTerm) && !isNaN(parseFloat(searchTerm));
+    const sinAcentos = term.normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[%_\\]/g, '');
+    const patron = `%${sinAcentos}%`;
+    const compacto = term.replace(/[^a-z0-9]/g, '');
+    const digitos = term.replace(/\D/g, '');
+    // Teléfono sin 0 ni 58 al inicio: "0414-361-7716" encuentra "584143617716"
+    const digitosTel = digitos.replace(/^(58|0)/, '');
+    const idBuscado = /^\d+$/.test(term) && term.length <= 9 ? Number(term) : -1;
 
-    let pedidos;
-    if (isNumericSearch) {
-      // Búsqueda por ID de pedido (búsqueda exacta)
-      pedidos = await sql`
-        SELECT * FROM pedidos_venta 
-        WHERE id = ${parseInt(searchTerm)}
-        ORDER BY fecha DESC
-        LIMIT 20
-      `;
-    } else {
-      // Búsqueda por nombre (búsqueda parcial case-insensitive)
-      const searchPattern = `%${searchTerm}%`;
-      pedidos = await sql`
+    const qStart = Date.now();
+    const rows = await sql`
+      WITH selected AS (
         SELECT * FROM pedidos_venta
-        WHERE nombre_cliente ILIKE ${searchPattern}
-        ORDER BY 
-          CASE 
-            WHEN nombre_cliente ILIKE ${searchPattern} THEN 1
-            ELSE 2
-          END,
-          fecha DESC
-        LIMIT 20
-      `;
-    }
+        WHERE translate(lower(COALESCE(nombre_cliente, '')), 'áéíóúüàèìòùñ', 'aeiouuaeioun') LIKE ${patron}
+           OR lower(COALESCE(cedula, '')) LIKE ${patron}
+           OR lower(COALESCE(telefono, '')) LIKE ${patron}
+           OR (${compacto.length >= 5} AND regexp_replace(lower(COALESCE(cedula, '')), '[^a-z0-9]', '', 'g') LIKE ${`%${compacto}%`})
+           -- Cédula solo con números: "V-25297768" encuentra "25297768"
+           OR (${digitos.length >= 5} AND regexp_replace(COALESCE(cedula, ''), '[^0-9]', '', 'g') LIKE ${`%${digitos}%`})
+           OR (${digitosTel.length >= 7} AND regexp_replace(COALESCE(telefono, ''), '[^0-9]', '', 'g') LIKE ${`%${digitosTel}%`})
+           OR id = ${idBuscado}
+        ORDER BY id DESC LIMIT 100
+      )
+      SELECT
+        s.*,
+        pv.id AS pv_id,
+        pv.pedido_venta_id,
+        pv.producto_id,
+        pv.cantidad,
+        pv.formula_id,
+        COALESCE(pv.formula_nombre, f.nombre) AS formula_nombre,
+        COALESCE(pv.nombre_producto, prod.nombre) AS producto_nombre,
+        COALESCE(pv.precio_venta, prod.precio_venta) AS precio_venta,
+        COALESCE(pv.costo_unitario, prod.costo) AS costo,
+        pv.orden_produccion_id,
+        COALESCE(pv.produccion_creada, FALSE) AS produccion_creada,
+        prod.image_url,
+        (COALESCE(op.produced_total,0) >= pv.cantidad) AS produccion_completada
+      FROM selected s
+      LEFT JOIN pedido_venta_productos pv ON pv.pedido_venta_id = s.id
+      LEFT JOIN productos prod ON prod.id = pv.producto_id
+      LEFT JOIN formulas f ON f.id = pv.formula_id
+      LEFT JOIN (
+        SELECT producto_terminado_id, COALESCE(SUM(cantidad),0) AS produced_total
+        FROM ordenes_produccion WHERE estado = 'Completada' GROUP BY producto_terminado_id
+      ) op ON op.producto_terminado_id = prod.id
+      ORDER BY s.id DESC, pv.id ASC
+    `;
+    logQueryTime('pedidosVenta.buscar', qStart, `rows=${rows?.length || 0}`);
 
-    // Enriquecer los pedidos con los detalles de productos
-    const pedidosConDetalle = [];
-    for (const p of pedidos) {
-      const productos = await sql`
-        SELECT pv.id, pv.pedido_venta_id, pv.producto_id, pv.cantidad, pv.formula_id,
-          COALESCE(pv.formula_nombre, f.nombre) AS formula_nombre,
-          COALESCE(pv.nombre_producto, prod.nombre) AS producto_nombre,
-          COALESCE(pv.precio_venta, prod.precio_venta) AS precio_venta,
-          COALESCE(pv.costo_unitario, prod.costo) AS costo,
-          pv.orden_produccion_id,
-          COALESCE(pv.produccion_creada, FALSE) AS produccion_creada,
-          prod.image_url,
-          (COALESCE(op.produced_total,0) >= pv.cantidad) AS produccion_completada
-        FROM pedido_venta_productos pv
-        LEFT JOIN productos prod ON prod.id = pv.producto_id
-        LEFT JOIN formulas f ON f.id = pv.formula_id
-        LEFT JOIN (
-          SELECT producto_terminado_id, COALESCE(SUM(cantidad),0) AS produced_total
-          FROM ordenes_produccion 
-          WHERE estado = 'Completada' 
-          GROUP BY producto_terminado_id
-        ) op ON op.producto_terminado_id = prod.id
-        WHERE pv.pedido_venta_id = ${p.id}
-      `;
-
-      // Calcular total del pedido
-      let total = 0;
-      const productosMapeados = productos.map((item) => {
-        const cantidad = Number(item.cantidad);
-        const precio = item.precio_venta != null ? parseFloat(item.precio_venta) : 0;
-        const costo = item.costo != null ? parseFloat(item.costo) : null;
-        const subtotal = cantidad * (isNaN(precio) ? 0 : precio);
-        total += subtotal;
-
-        return {
-          id: item.id,
-          pedido_venta_id: item.pedido_venta_id,
-          producto_id: item.producto_id,
-          formula_id: item.formula_id || null,
-          formula_nombre: item.formula_nombre || null,
-          orden_produccion_id: item.orden_produccion_id || null,
-          produccion_creada: !!item.produccion_creada,
-          cantidad,
-          producto_nombre: item.producto_nombre,
-          produccion_completada: !!item.produccion_completada,
-          precio_venta: isNaN(precio) ? null : precio,
-          costo: costo,
-          image_url: item.image_url,
-          subtotal
-        };
-      });
-
-      pedidosConDetalle.push({
-        ...p,
-        productos: productosMapeados,
-        total
+    const map = new Map();
+    for (const row of rows || []) {
+      if (!map.has(row.id)) map.set(row.id, { ...row, productos: [], total: 0 });
+      if (row.pv_id == null) continue;
+      const cantidad = Number(row.cantidad);
+      const precio = row.precio_venta != null ? parseFloat(row.precio_venta) : 0;
+      const costo = row.costo != null ? parseFloat(row.costo) : null;
+      const subtotal = cantidad * (isNaN(precio) ? 0 : precio);
+      const pedido = map.get(row.id);
+      pedido.total += subtotal;
+      pedido.productos.push({
+        id: row.pv_id,
+        pedido_venta_id: row.pedido_venta_id,
+        producto_id: row.producto_id,
+        formula_id: row.formula_id || null,
+        formula_nombre: row.formula_nombre || null,
+        orden_produccion_id: row.orden_produccion_id || null,
+        produccion_creada: !!row.produccion_creada,
+        cantidad,
+        producto_nombre: row.producto_nombre,
+        produccion_completada: !!row.produccion_completada,
+        precio_venta: isNaN(precio) ? null : precio,
+        costo,
+        image_url: row.image_url,
+        subtotal,
       });
     }
 
-    await attachAjustesToPedidos(pedidosConDetalle);
-    await attachCuponesToPedidos(pedidosConDetalle);
-
-    // Si solo hay un resultado y es búsqueda por ID, devolver directamente el objeto
-    if (isNumericSearch && pedidosConDetalle.length === 1) {
-      return res.json(pedidosConDetalle[0]);
-    }
-
-    res.json(pedidosConDetalle);
+    const pedidos = Array.from(map.values());
+    await attachAjustesToPedidos(pedidos);
+    await attachCuponesToPedidos(pedidos);
+    res.json(pedidos);
   } catch (err) {
     console.error('Error en búsqueda de pedidos:', err);
-    res.status(500).json({
-      error: 'Error al buscar pedidos',
-      details: err.message
-    });
+    res.status(500).json({ error: 'Error al buscar pedidos', details: err.message });
   }
 });
 
