@@ -3,6 +3,57 @@ const { neon } = require('@neondatabase/serverless');
 const sql = neon(process.env.DATABASE_URL);
 
 /**
+ * Esencia LIBRE por materia prima = lo que hay en los almacenes de materia prima
+ * (físico - comprometido) MENOS la esencia apartada por los pedidos pendientes.
+ *
+ * Apartada: por cada pedido que no está Completado ni Cancelado y cada presentación
+ * (fórmula) que pide, los frascos que aún faltan por producir (cantidad pedida - órdenes de
+ * producción Completadas de ese pedido y esa fórmula) x gramos de esencia por frasco.
+ * No se guarda nada en el inventario: la esencia solo se descuenta al producir. Al producir,
+ * sale del almacén y deja de estar apartada (no se cuenta dos veces); al cancelar, queda libre.
+ *
+ * Ejemplo: 100 g de esencia, 30 ml usa 10 g y hay 10 pedidos pendientes de 30 ml sin producir:
+ * libre = 100 - 100 = 0, el 30 ml sale agotado en la tienda.
+ */
+const ESENCIA_LIBRE = `
+  WITH almacen AS (
+    SELECT i.producto_id, SUM(i.stock_fisico - i.stock_comprometido) AS disponible
+    FROM inventario i
+    JOIN almacenes a ON a.id = i.almacen_id
+    WHERE a.es_materia_prima IS TRUE
+    GROUP BY i.producto_id
+  ),
+  pendientes AS (
+    SELECT l.pedido_venta_id, l.formula_id, SUM(l.cantidad) AS pedidos
+    FROM pedido_venta_productos l
+    JOIN pedidos_venta pv ON pv.id = l.pedido_venta_id
+    WHERE l.formula_id IS NOT NULL
+      AND LOWER(COALESCE(pv.estado, '')) NOT IN ('completado', 'cancelado')
+    GROUP BY l.pedido_venta_id, l.formula_id
+  ),
+  producidos AS (
+    SELECT o.pedido_venta_id, o.formula_id, SUM(o.cantidad) AS hechos
+    FROM ordenes_produccion o
+    WHERE o.estado = 'Completada' AND o.pedido_venta_id IN (SELECT pedido_venta_id FROM pendientes)
+    GROUP BY o.pedido_venta_id, o.formula_id
+  ),
+  apartada AS (
+    SELECT fc.materia_prima_id AS producto_id,
+           SUM(fc.cantidad * GREATEST(0, pe.pedidos - COALESCE(pr.hechos, 0))) AS gramos
+    FROM pendientes pe
+    LEFT JOIN producidos pr ON pr.pedido_venta_id = pe.pedido_venta_id AND pr.formula_id = pe.formula_id
+    JOIN formula_componentes fc ON fc.formula_id = pe.formula_id
+    JOIN productos mp ON mp.id = fc.materia_prima_id
+    WHERE mp.nombre ILIKE 'ESC.%INSP%' AND fc.cantidad > 0
+    GROUP BY fc.materia_prima_id
+  )
+  SELECT COALESCE(al.producto_id, ap.producto_id) AS producto_id,
+         COALESCE(al.disponible, 0) - COALESCE(ap.gramos, 0) AS disponible
+  FROM almacen al
+  FULL OUTER JOIN apartada ap ON ap.producto_id = al.producto_id
+`;
+
+/**
  * Esencia por presentación.
  *
  * Los perfumes se fabrican a pedido con su fórmula (presentación: 30 ml, 50 ml, 100 ml...).
@@ -10,8 +61,8 @@ const sql = neon(process.env.DATABASE_URL);
  * no alcanza para fabricar una unidad. Solo se revisa la esencia: el fijador y el alcohol
  * se asumen disponibles.
  *
- * El stock de la esencia es lo disponible (físico - comprometido) en los almacenes de
- * materia prima.
+ * El stock de la esencia es la esencia LIBRE (ver ESENCIA_LIBRE): lo que hay en los almacenes
+ * de materia prima menos lo apartado por los pedidos pendientes que aún no se producen.
  *
  * Ejemplo: con 32 g de esencia, si el de 100 ml pide 40 g, el de 50 ml 20 g y el de 30 ml 12 g,
  * solo el de 100 ml queda sin esencia; el perfume sigue disponible en 30 y 50 ml.
@@ -23,13 +74,7 @@ async function getFormulasSinEsencia(productIds, sqlClient = sql) {
   const ids = Array.from(new Set((productIds || []).map(Number).filter((n) => Number.isInteger(n) && n > 0)));
   if (ids.length === 0) return [];
   const rows = await sqlClient`
-    WITH esencia_disponible AS (
-      SELECT i.producto_id, SUM(i.stock_fisico - i.stock_comprometido) AS disponible
-      FROM inventario i
-      JOIN almacenes a ON a.id = i.almacen_id
-      WHERE a.es_materia_prima IS TRUE
-      GROUP BY i.producto_id
-    )
+    WITH esencia_disponible AS (${sqlClient.unsafe(ESENCIA_LIBRE)})
     SELECT DISTINCT f.id AS formula_id, f.producto_terminado_id AS producto_id
     FROM formulas f
     JOIN formula_componentes fc ON fc.formula_id = f.id
@@ -87,13 +132,7 @@ async function getQuedanPocosProductIds(productIds, frascos = 3, sqlClient = sql
   const ids = Array.from(new Set((productIds || []).map(Number).filter((n) => Number.isInteger(n) && n > 0)));
   if (ids.length === 0) return new Set();
   const rows = await sqlClient`
-    WITH esencia_disponible AS (
-      SELECT i.producto_id, SUM(i.stock_fisico - i.stock_comprometido) AS disponible
-      FROM inventario i
-      JOIN almacenes a ON a.id = i.almacen_id
-      WHERE a.es_materia_prima IS TRUE
-      GROUP BY i.producto_id
-    )
+    WITH esencia_disponible AS (${sqlClient.unsafe(ESENCIA_LIBRE)})
     SELECT DISTINCT f.producto_terminado_id AS producto_id
     FROM formulas f
     JOIN formula_componentes fc ON fc.formula_id = f.id
@@ -122,13 +161,7 @@ async function getEsenciaCatalogo(productIds, sqlClient = sql) {
   const porFormula = new Map(); const porProducto = new Map();
   if (ids.length === 0) return { porFormula, porProducto };
   const rows = await sqlClient`
-    WITH esencia_disponible AS (
-      SELECT i.producto_id, SUM(i.stock_fisico - i.stock_comprometido) AS disponible
-      FROM inventario i
-      JOIN almacenes a ON a.id = i.almacen_id
-      WHERE a.es_materia_prima IS TRUE
-      GROUP BY i.producto_id
-    )
+    WITH esencia_disponible AS (${sqlClient.unsafe(ESENCIA_LIBRE)})
     SELECT f.id AS formula_id, f.producto_terminado_id AS producto_id, fc.materia_prima_id AS esencia_id,
            fc.cantidad AS gramos, COALESCE(ed.disponible, 0) AS disponible
     FROM formulas f
@@ -164,13 +197,7 @@ async function getEsenciasQueNoAlcanzan(lineas, sqlClient = sql) {
   });
   if (cantPorFormula.size === 0) return [];
   const rows = await sqlClient`
-    WITH esencia_disponible AS (
-      SELECT i.producto_id, SUM(i.stock_fisico - i.stock_comprometido) AS disponible
-      FROM inventario i
-      JOIN almacenes a ON a.id = i.almacen_id
-      WHERE a.es_materia_prima IS TRUE
-      GROUP BY i.producto_id
-    )
+    WITH esencia_disponible AS (${sqlClient.unsafe(ESENCIA_LIBRE)})
     SELECT fc.formula_id, fc.materia_prima_id AS esencia_id, mp.nombre, fc.cantidad AS gramos, COALESCE(ed.disponible, 0) AS disponible
     FROM formula_componentes fc
     JOIN productos mp ON mp.id = fc.materia_prima_id
