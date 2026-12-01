@@ -9,7 +9,7 @@ const { getMasPedidosIds } = require('../services/productosMasPedidos');
 
 // GET / -> catálogo público de productos
 // Query params opcionales:
-//  - q: texto a buscar en nombre (LIKE)
+//  - q: texto a buscar en el nombre o en el nombre Mirra de la ficha (LIKE)
 //  - includeOutOfStock=true: incluir productos con stock <= 0
 //  - limit: número máximo de resultados
 router.get('/', async (req, res) => {
@@ -30,7 +30,7 @@ router.get('/', async (req, res) => {
         JOIN almacenes a ON a.id = i.almacen_id
         WHERE a.es_materia_prima IS NOT TRUE
           AND p.visible_en_catalogo IS NOT FALSE
-          AND p.nombre ILIKE ${patternClause}
+          AND (p.nombre ILIKE ${patternClause} OR p.ficha->>'nombre_mirra' ILIKE ${patternClause})
         ${lim ? sql`LIMIT ${lim}` : sql``}
       `;
     } else {
@@ -55,7 +55,7 @@ router.get('/', async (req, res) => {
           LEFT JOIN categorias c ON c.id = p.categoria_id
           LEFT JOIN marcas m ON m.id = p.marca_id
           WHERE p.visible_en_catalogo IS NOT FALSE
-          ${patternClause ? sql`AND p.nombre ILIKE ${patternClause}` : sql``}
+          ${patternClause ? sql`AND (p.nombre ILIKE ${patternClause} OR p.ficha->>'nombre_mirra' ILIKE ${patternClause})` : sql``}
           ORDER BY RANDOM()
           ${lim ? sql`LIMIT ${lim}` : sql``}
         `;
