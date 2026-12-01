@@ -69,13 +69,13 @@ async function paginaCompartir(req, res) {
     const pres = (p.presentaciones || []).filter((x) => x && x.precio != null);
     const tamanos = Array.from(new Set(pres.map((x) => tamanoDe(x.nombre)).filter(Boolean))).sort((a, b) => a - b);
 
-    // Con nombre Mirra (estilo nuevo): "Café de Medianoche · inspirado en Black Opium".
+    // Con nombre Mirra (estilo nuevo): "Café de Medianoche · Inspirado en Black Opium".
     // Sin nombre Mirra: como siempre, "Black Opium · Mirra Perfumería".
     const nombreMirra = String(ficha?.nombre_mirra || '').trim();
     const inspirado = String(ficha?.inspirado_en || '').trim();
     const nombre = nombreMirra || nombreBonito(p.nombre);
     const titulo = nombreMirra
-      ? `${nombreMirra} · inspirado en ${inspirado || nombreBonito(p.nombre)}`
+      ? `${nombreMirra} · Inspirado en ${inspirado || nombreBonito(p.nombre)}`
       : `${nombre} · Mirra Perfumería`;
     const partes = [];
     if (!nombreMirra && inspirado) partes.push(`Inspirado en ${inspirado}.`);
