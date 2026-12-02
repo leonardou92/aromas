@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node server.js",
     "seed": "node initNeonDB.js",
+    "migrate:cupones": "node scripts/create_cupones_tables.js",
     "test": "jest",
     "format": "prettier --write .",
     "dev": "nodemon server.js"
@@ -24,11 +25,12 @@
     "jsonwebtoken": "^9.0.2",
     "mongoose": "^7.8.7",
     "multer": "^2.0.2",
+    "sharp": "^0.33.5",
     "swagger-ui-express": "^5.0.1"
   },
   "devDependencies": {
     "jest": "^30.2.0",
-    "nodemon": "^3.1.10",
+    "nodemon": "^3.1.14",
     "prettier": "^2.8.8",
     "supertest": "^7.1.4"
   }

@@ -2,6 +2,8 @@ const express = require('express');
 const router = express.Router();
 const { neon } = require('@neondatabase/serverless');
 const sql = neon(process.env.DATABASE_URL);
+const { snapshotPaidOrderCommission } = require('../services/influencerCommissionSnapshots');
+const { requierePermiso } = require('../services/permisos');
 
 function validarPago(body) {
   if (!body.pedido_venta_id || isNaN(Number(body.pedido_venta_id)))
@@ -42,6 +44,63 @@ router.get('/', async (req, res) => {
         : null,
     }));
     res.json(enriched);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.get('/resumen-metodo-moneda', requierePermiso('rep_ventas_metodo'), async (req, res) => {
+  try {
+    const fechaInicio = typeof req.query.fecha_inicio === 'string' ? req.query.fecha_inicio.trim() : '';
+    const fechaFin = typeof req.query.fecha_fin === 'string' ? req.query.fecha_fin.trim() : '';
+
+    const baseSelect = sql`
+      SELECT
+        COALESCE(f.nombre, 'Metodo no definido') AS metodo,
+        COALESCE(NULLIF(TRIM(p.tasa_simbolo), ''), NULLIF(TRIM(b.moneda), ''), 'SIN_MONEDA') AS moneda,
+        COUNT(*)::int AS cantidad,
+        COALESCE(SUM(COALESCE(p.monto, 0)), 0) AS monto
+      FROM pagos p
+      LEFT JOIN formas_pago f ON f.id = p.forma_pago_id
+      LEFT JOIN bancos b ON b.id = p.banco_id
+    `;
+
+    let rows;
+    if (fechaInicio && fechaFin) {
+      rows = await sql` ${baseSelect} WHERE DATE(COALESCE(p.fecha_transaccion, p.fecha)) >= DATE(${fechaInicio}) AND DATE(COALESCE(p.fecha_transaccion, p.fecha)) <= DATE(${fechaFin}) GROUP BY COALESCE(f.nombre, 'Metodo no definido'), COALESCE(NULLIF(TRIM(p.tasa_simbolo), ''), NULLIF(TRIM(b.moneda), ''), 'SIN_MONEDA') ORDER BY COALESCE(SUM(COALESCE(p.monto, 0)), 0) DESC, COALESCE(f.nombre, 'Metodo no definido') ASC`;
+    } else if (fechaInicio) {
+      rows = await sql` ${baseSelect} WHERE DATE(COALESCE(p.fecha_transaccion, p.fecha)) >= DATE(${fechaInicio}) GROUP BY COALESCE(f.nombre, 'Metodo no definido'), COALESCE(NULLIF(TRIM(p.tasa_simbolo), ''), NULLIF(TRIM(b.moneda), ''), 'SIN_MONEDA') ORDER BY COALESCE(SUM(COALESCE(p.monto, 0)), 0) DESC, COALESCE(f.nombre, 'Metodo no definido') ASC`;
+    } else if (fechaFin) {
+      rows = await sql` ${baseSelect} WHERE DATE(COALESCE(p.fecha_transaccion, p.fecha)) <= DATE(${fechaFin}) GROUP BY COALESCE(f.nombre, 'Metodo no definido'), COALESCE(NULLIF(TRIM(p.tasa_simbolo), ''), NULLIF(TRIM(b.moneda), ''), 'SIN_MONEDA') ORDER BY COALESCE(SUM(COALESCE(p.monto, 0)), 0) DESC, COALESCE(f.nombre, 'Metodo no definido') ASC`;
+    } else {
+      rows = await sql` ${baseSelect} GROUP BY COALESCE(f.nombre, 'Metodo no definido'), COALESCE(NULLIF(TRIM(p.tasa_simbolo), ''), NULLIF(TRIM(b.moneda), ''), 'SIN_MONEDA') ORDER BY COALESCE(SUM(COALESCE(p.monto, 0)), 0) DESC, COALESCE(f.nombre, 'Metodo no definido') ASC`;
+    }
+
+    const byMethod = {};
+    for (const row of rows || []) {
+      const metodo = row.metodo;
+      if (!byMethod[metodo]) {
+        byMethod[metodo] = { metodo, monto_total: 0, cantidad_total: 0, monedas: [] };
+      }
+      const monto = Number(row.monto || 0);
+      const cantidad = Number(row.cantidad || 0);
+      byMethod[metodo].monto_total += monto;
+      byMethod[metodo].cantidad_total += cantidad;
+      byMethod[metodo].monedas.push({
+        moneda: row.moneda,
+        monto,
+        cantidad,
+      });
+    }
+
+    const data = Object.values(byMethod)
+      .map((item) => ({
+        ...item,
+        monedas: item.monedas.sort((a, b) => b.monto - a.monto),
+      }))
+      .sort((a, b) => b.monto_total - a.monto_total);
+
+    res.json(data);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -104,6 +163,7 @@ router.post('/', async (req, res) => {
       }, ${req.body.fecha_transaccion || null}, NOW(), ${tasaVal || null}, ${
         tasaSimbolo || null
       }) RETURNING *`;
+    await snapshotPaidOrderCommission(pedido_venta_id, sql);
     res.status(201).json(result[0]);
   } catch (err) {
     res.status(500).json({ error: err.message });

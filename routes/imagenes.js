@@ -25,6 +25,7 @@ const {
   GetObjectCommand,
 } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
+const { claveMiniatura, crearMiniatura, CACHE_CONTROL } = require('../services/miniaturas');
 
 const router = express.Router();
 
@@ -85,14 +86,37 @@ const SIGNED_EXPIRES = Number(process.env.SIGNED_URL_EXPIRES_SECONDS || 604800);
 async function ensureBucket() {
   try {
     await s3.send(new HeadBucketCommand({ Bucket: BUCKET }));
-  } catch {
-    await s3.send(new CreateBucketCommand({ Bucket: BUCKET }));
+  } catch (err) {
+    // Si el error es un 502 o algo que no es S3, mejor no intentar crear el bucket
+    if (err.$metadata && err.$metadata.httpStatusCode === 502) {
+      throw new Error('Servicio MinIO inaccesible (502 Bad Gateway). Revisa la infraestructura.');
+    }
+    try {
+      await s3.send(new CreateBucketCommand({ Bucket: BUCKET }));
+    } catch (createErr) {
+      console.error('Error asegurando el bucket:', createErr.message);
+    }
   }
 }
 
 function buildPublicUrl(key) {
   if (!PUBLIC_BASE_URL) return null;
   return `${PUBLIC_BASE_URL.replace(/\/$/, '')}/${BUCKET}/${key}`;
+}
+
+/**
+ * Reconstruye una URL válida a partir de la key guardada en BD.
+ * Nunca debe persistirse una URL firmada: se genera "al vuelo" aquí.
+ */
+async function resolveImageUrl(key) {
+  if (!key) return null;
+  const publicUrl = buildPublicUrl(key);
+  if (publicUrl) return publicUrl;
+  return getSignedUrl(
+    s3,
+    new GetObjectCommand({ Bucket: BUCKET, Key: key }),
+    { expiresIn: SIGNED_EXPIRES }
+  );
 }
 
 /* =========================
@@ -121,6 +145,23 @@ router.post('/upload', upload.single('image'), async (req, res) => {
       ContentType: req.file.mimetype,
     }));
 
+    // Copia liviana (WebP, mismo tamaño) para las cintas de la portada. Si falla, la subida sigue igual
+    // (la tienda usa la foto original cuando no hay miniatura).
+    const keyMini = claveMiniatura(key);
+    if (keyMini && req.file.mimetype !== 'image/gif') {
+      try {
+        await s3.send(new PutObjectCommand({
+          Bucket: BUCKET,
+          Key: keyMini,
+          Body: await crearMiniatura(req.file.buffer),
+          ContentType: 'image/webp',
+          CacheControl: CACHE_CONTROL,
+        }));
+      } catch (errMini) {
+        console.error('No se pudo crear la miniatura de', key, errMini.message);
+      }
+    }
+
     // Preferir URL pública fija
     const publicUrl = buildPublicUrl(key);
     if (publicUrl) {
@@ -148,12 +189,12 @@ router.post('/upload', upload.single('image'), async (req, res) => {
     });
   } catch (err) {
     console.error('Error subiendo imagen:', err);
-    
+
     // Log de la respuesta cruda para depuración
     if (err.$response) {
       console.error('Respuesta cruda del servidor:', err.$response);
     }
-    
+
     return res.status(500).json({
       ok: false,
       error: err.message || 'Error interno al subir imagen',
@@ -162,3 +203,4 @@ router.post('/upload', upload.single('image'), async (req, res) => {
 });
 
 module.exports = router;
+module.exports.resolveImageUrl = resolveImageUrl;

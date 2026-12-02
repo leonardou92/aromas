@@ -14,3 +14,9 @@ coverage/
 # IDE
 .vscode/
 .idea/
+
+# Respaldos de fichas que crea scripts/importar_estilo_tienda.js
+scripts/respaldos/
+
+# Resultados de scripts/revision_esencias.js (pueden tener nombres de clientes)
+revision-esencias-*/

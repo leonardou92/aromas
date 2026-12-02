@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { neon } = require('@neondatabase/serverless');
 const sql = neon(process.env.DATABASE_URL);
+const { mensajeFaltaMateriaPrima } = require('../services/mensajesProduccion');
 
 function validarFormula(body) {
   if (!body.producto_terminado_id || isNaN(Number(body.producto_terminado_id)))
@@ -134,7 +135,101 @@ router.get('/search', async (req, res) => {
   }
 });
 
+// NUEVOS METODOS PARA ACTUALIZAR PRECIOS
 
+// GET /api/formulas/by-like?q=30ml
+router.get('/by-like', async (req, res) => {
+  try {
+    const q = (req.query.q || '').toString().trim();
+    if (!q) return res.status(400).json({ error: 'q requerido' });
+
+    const rows = await sql`
+      SELECT f.*
+      FROM formulas f
+      WHERE f.nombre ILIKE ${'%' + q + '%'}
+      ORDER BY f.producto_terminado_id, f.nombre
+    `;
+
+    res.json({
+      data: rows,
+      meta: { total: rows.length, q },
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// PATCH /api/formulas/by-like/set-active
+// Body: { "q": "30ml", "activo": true|false }
+router.patch('/by-like/set-active', async (req, res) => {
+  const q = (req.body?.q || '').toString().trim();
+  const activo = req.body?.activo;
+
+  if (!q) return res.status(400).json({ error: 'q requerido' });
+  if (activo == null || typeof activo !== 'boolean') {
+    return res.status(400).json({ error: 'activo requerido y debe ser boolean' });
+  }
+
+  try {
+    await sql`BEGIN`;
+
+    const updated = await sql`
+      UPDATE formulas
+      SET activo = ${activo}
+      WHERE nombre ILIKE ${'%' + q + '%'}
+      RETURNING id, producto_terminado_id, nombre, activo
+    `;
+
+    await sql`COMMIT`;
+
+    return res.json({
+      success: true,
+      q,
+      activo,
+      updated_count: updated.length,
+      updated,
+    });
+  } catch (err) {
+    try { await sql`ROLLBACK`; } catch (e) { }
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// PATCH /api/formulas/by-like
+// Body: { "q": "ml", "precio_venta": 25.00 }
+router.patch('/by-like', async (req, res) => {
+  const q = (req.body?.q || '').toString().trim();
+  const precioVenta = req.body?.precio_venta;
+
+  if (!q) return res.status(400).json({ error: 'q requerido' });
+  if (precioVenta == null || isNaN(Number(precioVenta))) {
+    return res.status(400).json({ error: 'precio_venta requerido y debe ser numérico' });
+  }
+
+  try {
+    await sql`BEGIN`;
+
+    const updated = await sql`
+      UPDATE formulas
+      SET precio_venta = ${Number(precioVenta)}
+      WHERE nombre ILIKE ${'%' + q + '%'}
+      RETURNING id, producto_terminado_id, nombre, precio_venta
+    `;
+
+    await sql`COMMIT`;
+
+    return res.json({
+      success: true,
+      q,
+      precio_venta: Number(precioVenta),
+      updated_count: updated.length,
+      updated,
+    });
+  } catch (err) {
+    try { await sql`ROLLBACK`; } catch (e) { }
+    return res.status(500).json({ error: err.message });
+  }
+});
 
 router.post('/', async (req, res) => {
   const error = validarFormula(req.body);
@@ -143,13 +238,13 @@ router.post('/', async (req, res) => {
     // Asegurar columna nombre en DB si por alguna razón la migración no se ejecutó
     try {
       await sql`ALTER TABLE formulas ADD COLUMN nombre VARCHAR(200);`;
-    } catch (e) {}
+    } catch (e) { }
     try {
       await sql`ALTER TABLE formulas ADD COLUMN costo NUMERIC;`;
-    } catch (e) {}
+    } catch (e) { }
     try {
       await sql`ALTER TABLE formulas ADD COLUMN precio_venta NUMERIC;`;
-    } catch (e) {}
+    } catch (e) { }
     const { producto_terminado_id, componentes, nombre } = req.body;
     const { costo, precio_venta } = req.body;
     // `tamano_id` es legacy y ya no se utiliza: las presentaciones se modelan como filas en `formulas`.
@@ -182,9 +277,10 @@ router.put('/:id', async (req, res) => {
     // Asegurar columna nombre en DB si por alguna razón la migración no se ejecutó
     try {
       await sql`ALTER TABLE formulas ADD COLUMN nombre VARCHAR(200);`;
-    } catch (e) {}
+    } catch (e) { }
     const { producto_terminado_id, componentes, nombre } = req.body;
     const { costo, precio_venta } = req.body;
+    const activo = req.body.activo !== undefined ? Boolean(req.body.activo) : undefined;
     await sql`BEGIN`;
     // Verificar que la fórmula exista
     const f = await sql`SELECT * FROM formulas WHERE id = ${formulaId} FOR NO KEY UPDATE`;
@@ -192,8 +288,12 @@ router.put('/:id', async (req, res) => {
       await sql`ROLLBACK`;
       return res.status(404).json({ error: 'Fórmula no encontrada' });
     }
-    // Actualizar producto_terminado_id
-    await sql`UPDATE formulas SET producto_terminado_id = ${producto_terminado_id}, nombre = ${nombre}, costo = ${costo}, precio_venta = ${precio_venta} WHERE id = ${formulaId}`;
+    // Actualizar fórmula
+    if (activo !== undefined) {
+      await sql`UPDATE formulas SET producto_terminado_id = ${producto_terminado_id}, nombre = ${nombre}, costo = ${costo}, precio_venta = ${precio_venta}, activo = ${activo} WHERE id = ${formulaId}`;
+    } else {
+      await sql`UPDATE formulas SET producto_terminado_id = ${producto_terminado_id}, nombre = ${nombre}, costo = ${costo}, precio_venta = ${precio_venta} WHERE id = ${formulaId}`;
+    }
     // Reemplazar componentes: eliminar existentes e insertar nuevos
     await sql`DELETE FROM formula_componentes WHERE formula_id = ${formulaId}`;
     for (const c of componentes) {
@@ -216,7 +316,7 @@ router.put('/:id', async (req, res) => {
   } catch (err) {
     try {
       await sql`ROLLBACK`;
-    } catch (e) {}
+    } catch (e) { }
     res.status(500).json({ error: err.message });
   }
 });
@@ -244,7 +344,7 @@ router.delete('/:id', async (req, res) => {
   } catch (err) {
     try {
       await sql`ROLLBACK`;
-    } catch (e) {}
+    } catch (e) { }
     res.status(500).json({ error: err.message });
   }
 });
@@ -342,7 +442,7 @@ router.post('/:id/produccion', async (req, res) => {
         await sql`ROLLBACK`;
         return res
           .status(400)
-          .json({ error: `Materia prima ${comp.materia_prima_id} insuficiente` });
+          .json({ error: await mensajeFaltaMateriaPrima(sql, { productoTerminadoId: f[0].producto_terminado_id, formulaId: comp.formula_id, materiaPrimaId: comp.materia_prima_id, requerido: required, disponible: totalAvailable }) });
       }
     }
 
@@ -377,7 +477,7 @@ router.post('/:id/produccion', async (req, res) => {
         if (!updatedInv || updatedInv.length === 0) {
           await sql`ROLLBACK`;
           return res.status(400).json({
-            error: `Inventario insuficiente al consumir materia prima id ${comp.materia_prima_id}`,
+            error: await mensajeFaltaMateriaPrima(sql, { productoTerminadoId: f[0].producto_terminado_id, formulaId: comp.formula_id, materiaPrimaId: comp.materia_prima_id }),
           });
         }
         materialesMovidos.push({
@@ -417,9 +517,10 @@ router.post('/:id/produccion', async (req, res) => {
   } catch (err) {
     try {
       await sql`ROLLBACK`;
-    } catch (e) {}
+    } catch (e) { }
     return res.status(500).json({ error: err.message });
   }
 });
+
 
 module.exports = router;

@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { neon } = require('@neondatabase/serverless');
 const sql = neon(process.env.DATABASE_URL);
+const { mensajeFaltaMateriaPrima } = require('../services/mensajesProduccion');
 
 function validarOrden(body) {
   if (!body.producto_terminado_id || isNaN(Number(body.producto_terminado_id)))
@@ -14,7 +15,167 @@ function validarOrden(body) {
 
 router.get('/', async (req, res) => {
   try {
-    const result = await sql`SELECT * FROM ordenes_produccion`;
+    const { producto_terminado_id, estado } = req.query;
+    let result;
+    if (producto_terminado_id && !isNaN(Number(producto_terminado_id))) {
+      if (estado) {
+        result = await sql`SELECT * FROM ordenes_produccion WHERE producto_terminado_id = ${Number(producto_terminado_id)} AND estado = ${estado} ORDER BY fecha DESC`;
+      } else {
+        result = await sql`SELECT * FROM ordenes_produccion WHERE producto_terminado_id = ${Number(producto_terminado_id)} ORDER BY fecha DESC`;
+      }
+    } else if (estado) {
+      result = await sql`SELECT * FROM ordenes_produccion WHERE estado = ${estado} ORDER BY fecha DESC`;
+    } else {
+      result = await sql`SELECT * FROM ordenes_produccion ORDER BY fecha DESC`;
+    }
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /api/ordenes-produccion/resumen-por-producto
+// Devuelve cuántas veces se produjo (agregó esencia) para cada producto terminado.
+// Filtra solo órdenes Completadas. Responde: [{ producto_terminado_id, producto_nombre, veces_producido, cantidad_total_producida, ultima_produccion }]
+router.get('/resumen-por-producto', async (req, res) => {
+  try {
+    const { desde, hasta } = req.query;
+    let result;
+    if (desde && hasta) {
+      result = await sql`
+        SELECT
+          o.producto_terminado_id,
+          p.nombre AS producto_nombre,
+          COUNT(*) AS veces_producido,
+          SUM(o.cantidad) AS cantidad_total_producida,
+          MAX(o.fecha) AS ultima_produccion
+        FROM ordenes_produccion o
+        LEFT JOIN productos p ON p.id = o.producto_terminado_id
+        WHERE o.estado = 'Completada' AND o.fecha >= ${desde} AND o.fecha <= ${hasta}
+        GROUP BY o.producto_terminado_id, p.nombre
+        ORDER BY veces_producido DESC
+      `;
+    } else if (desde) {
+      result = await sql`
+        SELECT
+          o.producto_terminado_id,
+          p.nombre AS producto_nombre,
+          COUNT(*) AS veces_producido,
+          SUM(o.cantidad) AS cantidad_total_producida,
+          MAX(o.fecha) AS ultima_produccion
+        FROM ordenes_produccion o
+        LEFT JOIN productos p ON p.id = o.producto_terminado_id
+        WHERE o.estado = 'Completada' AND o.fecha >= ${desde}
+        GROUP BY o.producto_terminado_id, p.nombre
+        ORDER BY veces_producido DESC
+      `;
+    } else if (hasta) {
+      result = await sql`
+        SELECT
+          o.producto_terminado_id,
+          p.nombre AS producto_nombre,
+          COUNT(*) AS veces_producido,
+          SUM(o.cantidad) AS cantidad_total_producida,
+          MAX(o.fecha) AS ultima_produccion
+        FROM ordenes_produccion o
+        LEFT JOIN productos p ON p.id = o.producto_terminado_id
+        WHERE o.estado = 'Completada' AND o.fecha <= ${hasta}
+        GROUP BY o.producto_terminado_id, p.nombre
+        ORDER BY veces_producido DESC
+      `;
+    } else {
+      result = await sql`
+        SELECT
+          o.producto_terminado_id,
+          p.nombre AS producto_nombre,
+          COUNT(*) AS veces_producido,
+          SUM(o.cantidad) AS cantidad_total_producida,
+          MAX(o.fecha) AS ultima_produccion
+        FROM ordenes_produccion o
+        LEFT JOIN productos p ON p.id = o.producto_terminado_id
+        WHERE o.estado = 'Completada'
+        GROUP BY o.producto_terminado_id, p.nombre
+        ORDER BY veces_producido DESC
+      `;
+    }
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /api/ordenes-produccion/resumen-por-materia
+// Devuelve cuántos gramos de cada materia prima (esencia) se usaron en producciones completadas.
+// Responde: [{ materia_prima_id, materia_nombre, veces_producido, cantidad_total_gramos, ultima_produccion }]
+router.get('/resumen-por-materia', async (req, res) => {
+  try {
+    const { desde, hasta } = req.query;
+    let result;
+    if (desde && hasta) {
+      result = await sql`
+        SELECT
+          fc.materia_prima_id,
+          COALESCE(prod.nombre, ing.nombre) AS materia_nombre,
+          COUNT(DISTINCT o.id) AS veces_producido,
+          SUM(fc.cantidad * o.cantidad) AS cantidad_total_gramos,
+          MAX(o.fecha) AS ultima_produccion
+        FROM ordenes_produccion o
+        JOIN formula_componentes fc ON fc.formula_id = o.formula_id
+        LEFT JOIN productos prod ON prod.id = fc.materia_prima_id
+        LEFT JOIN ingredientes ing ON ing.id = fc.materia_prima_id
+        WHERE o.estado = 'Completada' AND o.fecha >= ${desde} AND o.fecha <= ${hasta}
+        GROUP BY fc.materia_prima_id, COALESCE(prod.nombre, ing.nombre)
+        ORDER BY cantidad_total_gramos DESC
+      `;
+    } else if (desde) {
+      result = await sql`
+        SELECT
+          fc.materia_prima_id,
+          COALESCE(prod.nombre, ing.nombre) AS materia_nombre,
+          COUNT(DISTINCT o.id) AS veces_producido,
+          SUM(fc.cantidad * o.cantidad) AS cantidad_total_gramos,
+          MAX(o.fecha) AS ultima_produccion
+        FROM ordenes_produccion o
+        JOIN formula_componentes fc ON fc.formula_id = o.formula_id
+        LEFT JOIN productos prod ON prod.id = fc.materia_prima_id
+        LEFT JOIN ingredientes ing ON ing.id = fc.materia_prima_id
+        WHERE o.estado = 'Completada' AND o.fecha >= ${desde}
+        GROUP BY fc.materia_prima_id, COALESCE(prod.nombre, ing.nombre)
+        ORDER BY cantidad_total_gramos DESC
+      `;
+    } else if (hasta) {
+      result = await sql`
+        SELECT
+          fc.materia_prima_id,
+          COALESCE(prod.nombre, ing.nombre) AS materia_nombre,
+          COUNT(DISTINCT o.id) AS veces_producido,
+          SUM(fc.cantidad * o.cantidad) AS cantidad_total_gramos,
+          MAX(o.fecha) AS ultima_produccion
+        FROM ordenes_produccion o
+        JOIN formula_componentes fc ON fc.formula_id = o.formula_id
+        LEFT JOIN productos prod ON prod.id = fc.materia_prima_id
+        LEFT JOIN ingredientes ing ON ing.id = fc.materia_prima_id
+        WHERE o.estado = 'Completada' AND o.fecha <= ${hasta}
+        GROUP BY fc.materia_prima_id, COALESCE(prod.nombre, ing.nombre)
+        ORDER BY cantidad_total_gramos DESC
+      `;
+    } else {
+      result = await sql`
+        SELECT
+          fc.materia_prima_id,
+          COALESCE(prod.nombre, ing.nombre) AS materia_nombre,
+          COUNT(DISTINCT o.id) AS veces_producido,
+          SUM(fc.cantidad * o.cantidad) AS cantidad_total_gramos,
+          MAX(o.fecha) AS ultima_produccion
+        FROM ordenes_produccion o
+        JOIN formula_componentes fc ON fc.formula_id = o.formula_id
+        LEFT JOIN productos prod ON prod.id = fc.materia_prima_id
+        LEFT JOIN ingredientes ing ON ing.id = fc.materia_prima_id
+        WHERE o.estado = 'Completada'
+        GROUP BY fc.materia_prima_id, COALESCE(prod.nombre, ing.nombre)
+        ORDER BY cantidad_total_gramos DESC
+      `;
+    }
     res.json(result);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -226,7 +387,7 @@ router.post('/:id/completar', async (req, res) => {
         await sql`ROLLBACK`;
         return res
           .status(400)
-          .json({ error: `Materia prima ${item.materia_prima_id} insuficiente. Requerido: ${required}, Disponible: ${totalAvailable}` });
+          .json({ error: await mensajeFaltaMateriaPrima(sql, { productoTerminadoId: ord.producto_terminado_id, formulaId: ord.formula_id, materiaPrimaId: item.materia_prima_id, requerido: required, disponible: totalAvailable }) });
       }
 
       // Consumir inventario (queries individuales pero dentro de transacción = rápido)
@@ -247,7 +408,7 @@ router.post('/:id/completar', async (req, res) => {
         if (!consumed || consumed.length === 0) {
           await sql`ROLLBACK`;
           return res.status(400).json({
-            error: `Inventario insuficiente al consumir materia prima id ${item.materia_prima_id}`,
+            error: await mensajeFaltaMateriaPrima(sql, { productoTerminadoId: ord.producto_terminado_id, formulaId: ord.formula_id, materiaPrimaId: item.materia_prima_id }),
           });
         }
 
