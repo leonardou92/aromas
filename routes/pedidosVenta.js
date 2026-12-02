@@ -2761,6 +2761,143 @@ router.post('/:id/cancelar', async (req, res) => {
   }
 });
 
+// POST /api/pedidos-venta/:id/reactivar -> un pedido Cancelado vuelve a Pendiente (deshace lo que hizo cancelar)
+//  1. Lo producido que se devolvió al inventario al cancelar (frascos y componentes) se vuelve a sacar,
+//     según los movimientos "Cancelación pedido N - ..." que aún no se hayan retirado. Si ya no alcanza, no se activa.
+//  2. El pedido vuelve a Pendiente con sus mismos perfumes, precios, pagos y descuentos.
+//  3. Cupón: se mantiene el descuento que ya tenía y se vuelve a contar el uso (aunque esté vencido o lleno).
+//  4. Sin pagos: toma la tasa activa de hoy, como todo pedido pendiente sin pago.
+//  5. Reservas: se recalculan con el mismo programa que corre al cancelar.
+router.post('/:id/reactivar', async (req, res) => {
+  const pedidoId = Number(req.params.id);
+  if (!Number.isInteger(pedidoId) || pedidoId < 1) return res.status(400).json({ error: 'ID inválido' });
+  try {
+    const pedidoRows = await sql`SELECT * FROM pedidos_venta WHERE id = ${pedidoId}`;
+    if (!pedidoRows || pedidoRows.length === 0) return res.status(404).json({ error: 'Pedido no encontrado' });
+    const pedido = pedidoRows[0];
+    if (pedido.estado !== 'Cancelado') {
+      return res.status(400).json({ error: 'Solo se puede activar un pedido cancelado' });
+    }
+
+    // 1. Lo devuelto al cancelar que todavía no se retiró (neto por producto y almacén)
+    const motivoCancel = `Cancelación pedido ${pedidoId} - %`;
+    const motivoReact = `Reactivación pedido ${pedidoId} - %`;
+    const porRetirar = await sql`
+      SELECT m.producto_id, m.almacen_id, p.nombre, a.nombre AS almacen,
+             SUM(CASE WHEN m.tipo = 'entrada' AND m.motivo LIKE ${motivoCancel} THEN m.cantidad
+                      WHEN m.tipo = 'salida' AND m.motivo LIKE ${motivoReact} THEN -m.cantidad
+                      ELSE 0 END) AS neto,
+             COALESCE(MAX(i.stock_fisico), 0) AS stock
+      FROM inventario_movimientos m
+      LEFT JOIN productos p ON p.id = m.producto_id
+      LEFT JOIN almacenes a ON a.id = m.almacen_id
+      LEFT JOIN inventario i ON i.producto_id = m.producto_id AND i.almacen_id = m.almacen_id
+      WHERE m.motivo LIKE ${motivoCancel} OR m.motivo LIKE ${motivoReact}
+      GROUP BY m.producto_id, m.almacen_id, p.nombre, a.nombre
+    `;
+    const retiros = (porRetirar || [])
+      .map((r) => ({ ...r, neto: Number(r.neto) || 0, stock: Number(r.stock) || 0 }))
+      .filter((r) => r.neto > 0);
+    const faltan = retiros.filter((r) => r.stock < r.neto);
+    if (faltan.length > 0) {
+      const detalle = faltan
+        .map((r) => `${r.nombre || `producto #${r.producto_id}`} (hay ${r.stock}, se necesitan ${r.neto}${r.almacen ? ` en ${r.almacen}` : ''})`)
+        .join(', ');
+      return res.status(400).json({
+        error: `No se puede activar: lo que ya estaba producido se devolvió al inventario al cancelar y ya no alcanza: ${detalle}.`,
+        faltantes: faltan.map((r) => ({ producto_id: r.producto_id, almacen_id: r.almacen_id, hay: r.stock, necesita: r.neto })),
+      });
+    }
+
+    // 2. Volver a Pendiente (solo si sigue cancelado: evita activarlo dos veces con doble toque)
+    const activado = await sql`
+      UPDATE pedidos_venta SET estado = 'Pendiente' WHERE id = ${pedidoId} AND estado = 'Cancelado' RETURNING id
+    `;
+    if (!activado || activado.length === 0) {
+      return res.status(409).json({ error: 'El pedido ya no está cancelado' });
+    }
+
+    const avisos = [];
+    for (const r of retiros) {
+      const hecho = await sql`
+        UPDATE inventario SET stock_fisico = stock_fisico - ${r.neto}
+        WHERE producto_id = ${r.producto_id} AND almacen_id = ${r.almacen_id} AND stock_fisico >= ${r.neto}
+        RETURNING id
+      `;
+      if (!hecho || hecho.length === 0) {
+        avisos.push(`No se pudo retirar ${r.neto} de ${r.nombre || `producto #${r.producto_id}`}`);
+        continue;
+      }
+      await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo)
+        VALUES (${r.producto_id}, ${r.almacen_id}, 'salida', ${r.neto}, ${`Reactivación pedido ${pedidoId} - retiro de lo devuelto al cancelar`})`;
+    }
+
+    // 3. Cupón: volver a contar el uso con el mismo descuento (si al cancelar se soltó)
+    if (pedido.cupon_id) {
+      try {
+        await ensureCuponesSchema();
+        const yaEsta = await sql`SELECT 1 FROM cupon_usos WHERE cupon_id = ${pedido.cupon_id} AND pedido_venta_id = ${pedidoId} LIMIT 1`;
+        if (!yaEsta || yaEsta.length === 0) {
+          const info = await sql`
+            SELECT col.tipo, col.porcentaje_comision
+            FROM cupones c LEFT JOIN colaboradores col ON col.id = c.colaborador_id
+            WHERE c.id = ${pedido.cupon_id} LIMIT 1
+          `;
+          const esInfluencer = info?.[0]?.tipo === 'influencer';
+          await sql`UPDATE cupones SET uso_actual = COALESCE(uso_actual, 0) + 1, actualizado_en = NOW() WHERE id = ${pedido.cupon_id}`;
+          await sql`
+            INSERT INTO cupon_usos (cupon_id, pedido_venta_id, descuento_aplicado, cliente_id, base_comisionable, porcentaje_comision, comision_monto, usado_en)
+            VALUES (${pedido.cupon_id}, ${pedidoId}, ${Number(pedido.descuento_cupon) || 0}, ${pedido.cliente_id ?? null}, 0,
+                    ${esInfluencer ? Number(info[0].porcentaje_comision) || 0 : 0}, 0, NOW())
+            ON CONFLICT (cupon_id, pedido_venta_id) DO NOTHING
+          `;
+          // Descuento y comisión calculados igual que al editar el pedido
+          await recalcularDescuentoCupon(pedidoId);
+        }
+      } catch (errCupon) {
+        console.error('Reactivar: no se pudo volver a contar el cupón:', errCupon.message || errCupon);
+        avisos.push('No se pudo volver a contar el uso del cupón');
+      }
+    }
+
+    // 4. Sin pagos: tasa activa de hoy
+    try {
+      await sql`
+        UPDATE pedidos_venta pv
+        SET tasa_cambio_monto = (SELECT monto FROM tasas_cambio WHERE activo = TRUE ORDER BY id DESC LIMIT 1)
+        WHERE pv.id = ${pedidoId}
+          AND EXISTS (SELECT 1 FROM tasas_cambio WHERE activo = TRUE)
+          AND NOT EXISTS (SELECT 1 FROM pagos p WHERE p.pedido_venta_id = pv.id)
+      `;
+    } catch (errTasa) {
+      console.error('Reactivar: no se pudo poner la tasa activa:', errTasa.message || errTasa);
+    }
+
+    // 5. Reservas: mismo recálculo en segundo plano que al cancelar
+    try {
+      const child = spawn(process.execPath, ['scripts/recalculate_comprometido.js', '--yes'], {
+        cwd: process.cwd(),
+        detached: true,
+        stdio: 'ignore',
+      });
+      child.unref();
+    } catch (errSpawn) {
+      console.error('Reactivar: no se pudo disparar el recálculo de reservas:', errSpawn);
+    }
+
+    return res.json({
+      success: true,
+      pedido_id: pedidoId,
+      estado: 'Pendiente',
+      retirado: retiros.map((r) => ({ producto_id: r.producto_id, almacen_id: r.almacen_id, cantidad: r.neto })),
+      avisos,
+    });
+  } catch (err) {
+    console.error('Error activando pedido:', err);
+    return res.status(500).json({ error: 'Error activando pedido', detail: err.message });
+  }
+});
+
 // export router al final del archivo (se mueve más abajo)
 
 // Crear orden de producción asociada a una línea de pedido
