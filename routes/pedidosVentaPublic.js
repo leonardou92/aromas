@@ -190,6 +190,36 @@ router.post('/', async (req, res) => {
       cuponAplicado = resultadoCupon.cupon;
     }
 
+    // No se aceptan perfumes ocultos de la tienda ni tamaños desactivados, aunque sigan en el
+    // carrito guardado del cliente (el panel usa otra ruta y no pasa por aquí).
+    const idsPedidos = [...new Set(productos.map((p) => Number(p.producto_id)))];
+    const idsFormPedidas = [...new Set(productos.map((p) => Number(p.formula_id)).filter((n) => Number.isInteger(n) && n > 0))];
+    const filasProd = await sql`SELECT id, nombre, COALESCE(visible_en_catalogo, TRUE) AS visible FROM productos WHERE id = ANY(${idsPedidos})`;
+    const filasForm = idsFormPedidas.length
+      ? await sql`SELECT id, nombre, producto_terminado_id, COALESCE(activo, FALSE) AS activo FROM formulas WHERE id = ANY(${idsFormPedidas})`
+      : [];
+    const prodPorId = new Map((filasProd || []).map((r) => [Number(r.id), r]));
+    const formPorId = new Map((filasForm || []).map((r) => [Number(r.id), r]));
+    const noDisponibles = productos.filter((p) => {
+      const prod = prodPorId.get(Number(p.producto_id));
+      if (!prod || !prod.visible) return true;
+      const fid = Number(p.formula_id);
+      if (!(Number.isInteger(fid) && fid > 0)) return false;
+      const f = formPorId.get(fid);
+      return !f || !f.activo || Number(f.producto_terminado_id) !== Number(p.producto_id);
+    });
+    if (noDisponibles.length > 0) {
+      const nombres = noDisponibles.map((p) => {
+        const f = formPorId.get(Number(p.formula_id));
+        const prod = prodPorId.get(Number(p.producto_id));
+        return (prod && prod.visible && f?.nombre) || prod?.nombre || 'un perfume';
+      });
+      return res.status(400).json({
+        error: `Ya no está disponible: ${[...new Set(nombres)].join(', ')}. Quítalo del carrito para continuar.`,
+        productos_no_disponibles: [...new Set(noDisponibles.map((p) => Number(p.producto_id)))],
+      });
+    }
+
     // No se aceptan tamaños sin esencia suficiente, aunque estén en el carrito.
     // Cada línea se revisa por su presentación (formula_id); si no trae, por el perfume completo.
     const idsProducto = productos.map((p) => p.producto_id);
