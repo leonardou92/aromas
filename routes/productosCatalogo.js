@@ -12,8 +12,14 @@ const { getMasPedidosIds } = require('../services/productosMasPedidos');
 //  - q: texto a buscar en el nombre o en el nombre Mirra de la ficha (LIKE)
 //  - includeOutOfStock=true: incluir productos con stock <= 0
 //  - limit: número máximo de resultados
-router.get('/', async (req, res) => {
+// opciones (solo la lista del panel, /api/productos/para-pedido):
+//  - incluirOcultos: también los perfumes ocultos de la tienda (con oculto: true)
+//  - quitarAgotados: sin perfumes agotados ni tamaños sin esencia
+function crearCatalogo({ incluirOcultos = false, quitarAgotados = false } = {}) {
+  return async (req, res) => {
   try {
+    // Filtro de visibilidad: la tienda solo ve los visibles; el panel ve todos
+    const soloVisibles = incluirOcultos ? sql`` : sql`AND p.visible_en_catalogo IS NOT FALSE`;
     const { q, includeOutOfStock, limit } = req.query;
     const hasQ = q && q.toString().trim() !== '';
     const includeOut = includeOutOfStock === 'true';
@@ -31,7 +37,7 @@ router.get('/', async (req, res) => {
         JOIN inventario i ON i.producto_id = p.id
         JOIN almacenes a ON a.id = i.almacen_id
         WHERE a.es_materia_prima IS NOT TRUE
-          AND p.visible_en_catalogo IS NOT FALSE
+          ${soloVisibles}
           AND (translate(lower(p.nombre), 'áéíóúüàèìòùñ', 'aeiouuaeioun') LIKE ${patternClause} OR translate(lower(p.ficha->>'nombre_mirra'), 'áéíóúüàèìòùñ', 'aeiouuaeioun') LIKE ${patternClause})
         ${lim ? sql`LIMIT ${lim}` : sql``}
       `;
@@ -42,7 +48,7 @@ router.get('/', async (req, res) => {
         JOIN inventario i ON i.producto_id = p.id
         JOIN almacenes a ON a.id = i.almacen_id
         WHERE a.es_materia_prima IS NOT TRUE
-          AND p.visible_en_catalogo IS NOT FALSE
+          ${soloVisibles}
         ${lim ? sql`LIMIT ${lim}` : sql``}
       `;
     }
@@ -56,7 +62,7 @@ router.get('/', async (req, res) => {
           FROM productos p
           LEFT JOIN categorias c ON c.id = p.categoria_id
           LEFT JOIN marcas m ON m.id = p.marca_id
-          WHERE p.visible_en_catalogo IS NOT FALSE
+          WHERE TRUE ${soloVisibles}
           ${patternClause ? sql`AND (translate(lower(p.nombre), 'áéíóúüàèìòùñ', 'aeiouuaeioun') LIKE ${patternClause} OR translate(lower(p.ficha->>'nombre_mirra'), 'áéíóúüàèìòùñ', 'aeiouuaeioun') LIKE ${patternClause})` : sql``}
           ORDER BY RANDOM()
           ${lim ? sql`LIMIT ${lim}` : sql``}
@@ -93,7 +99,7 @@ router.get('/', async (req, res) => {
           GROUP BY producto_id
         ) inv_tot ON inv_tot.producto_id = p.id
         WHERE p.id = ANY(${prodIds})
-          AND COALESCE(p.visible_en_catalogo, TRUE) = TRUE
+          ${soloVisibles}
         ORDER BY RANDOM()
       `;
     }
@@ -185,6 +191,7 @@ router.get('/', async (req, res) => {
         stock: Number(p.stock),
         precio_venta: p.precio_venta,
         destacado: Boolean(p.destacado),
+        ...(incluirOcultos ? { oculto: p.visible_en_catalogo === false } : {}),
         agotado: agotados.has(Number(p.id)),
         quedan_pocos: !agotados.has(Number(p.id)) && quedanPocos.has(Number(p.id)),
         esencia_disponible_g: esencia.porProducto.get(Number(p.id)) ?? null,
@@ -199,6 +206,8 @@ router.get('/', async (req, res) => {
         ficha: fichaPublica(p.ficha),
       };
     })
+      // Panel: sin perfumes agotados ni tamaños sin esencia
+      .map((prod) => (quitarAgotados ? { ...prod, formulas: prod.agotado ? [] : prod.formulas.filter((f) => !f.agotada) } : prod))
       // Filtrar solo productos que tengan al menos una fórmula (presentación)
       .filter((prod) => Array.isArray(prod.formulas) && prod.formulas.length > 0);
 
@@ -207,6 +216,15 @@ router.get('/', async (req, res) => {
     console.error('Error en /api/productos/catalogo', err);
     res.status(500).json({ error: err.message });
   }
-});
+  };
+}
+
+// Tienda (pública): solo perfumes visibles, con los agotados marcados
+router.get('/', crearCatalogo());
+
+// Panel (con sesión): lista para "Agregar producto" en un pedido, con ocultos y sin agotados
+const paraPedido = express.Router();
+paraPedido.get('/', crearCatalogo({ incluirOcultos: true, quitarAgotados: true }));
 
 module.exports = router;
+module.exports.paraPedido = paraPedido;

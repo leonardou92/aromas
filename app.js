@@ -15,7 +15,8 @@ const corsOptions = {
       'http://localhost:5173',
       'http://localhost:8080',
       'http://localhost:8081',
-      'http://localhost:3000'
+      'http://localhost:3000',
+      'http://192.168.0.254:8080'
     ];
     // Permitir si no hay origin (como apps móviles o curl) o si está en la lista
     // Solo el dominio real y sus subdominios (antes bastaba con "contener" mirraperfumeria.com)
@@ -145,6 +146,8 @@ app.use('/api', authMiddleware, (req, res, next) => {
 });
 
 // Rutas protegidas
+// Lista para "Agregar producto" en un pedido del panel: con ocultos y sin agotados (antes de /api/productos)
+app.use('/api/productos/para-pedido', authMiddleware, require('./routes/productosCatalogo').paraPedido);
 app.use('/api/productos', authMiddleware, require('./routes/productos'));
 app.use('/api/almacenes', authMiddleware, require('./routes/almacenes'));
 app.use('/api/sucursales', authMiddleware, require('./routes/sucursales'));
